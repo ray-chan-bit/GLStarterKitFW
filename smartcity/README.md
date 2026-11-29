@@ -59,6 +59,14 @@ The firmware stores coordinates as integer microdegrees
 (57.686900° → `57686900`) and formats them to 6 decimals in the JSON. Integers
 avoid floating-point rounding, and 6 decimals are about 0.1 m.
 
+`map_env.html` also subscribes to the board's existing sensor topics from the
+original firmware:
+
+```
+SBC/<Device ID>/temperature    e.g. 25.0   (°C, DHT11)
+SBC/<Device ID>/humidity       e.g. 26     (%, DHT11)
+```
+
 ## Components
 
 | Part | Files | Role |
@@ -67,9 +75,11 @@ avoid floating-point rounding, and 6 decimals are about 0.1 m.
 | Button presets | `include/location_presets.hpp`, `src/location_presets.cpp` | SWT4 cycles through 3 preset locations in Gothenburg |
 | NMEA parser | `include/nmea_parser.hpp`, `src/nmea_parser.cpp` | Turns RMC sentences into microdegrees; integer-only, no FreeRTOS, tested on the PC |
 | NMEA TCP receiver | `include/nmea_tcp_receiver.hpp`, `src/nmea_tcp_receiver.cpp` | Listens on TCP port 5001, feeds the parser, publishes at most every 2 s |
-| GPS simulator | `smartcity/gps_sim.py` | Sends NMEA RMC sentences to the board |
+| GPS simulator | `smartcity/gps_sim.py` | Sends NMEA RMC sentences to the board; any point with `--point` |
 | Map | `smartcity/map.html` | Leaflet map with OpenStreetMap tiles; subscribes over MQTT WebSockets |
+| Map with environment data | `smartcity/map_env.html` | Same map, plus the board's temperature and humidity in the bin's popup |
 | Tests | `tests/nmea_parser_test.cpp`, `smartcity/test_invalid.sh` | Parser unit tests; invalid messages for the map |
+| Results | `smartcity/results/` | MQTT log of a demo run and the unit test output |
 
 Other firmware changes: `include/location.hpp` (the `Location` type),
 `include/settings.hpp` (object and presets), `src/main.cpp` (wiring),
@@ -116,8 +126,15 @@ website origin.
 cd smartcity && python3 -m http.server 8000
 ```
 
-Open <http://localhost:8000/map.html>. The status box shows
-"Waiting for location of bin-rui-001…" until the first location arrives.
+Open one of:
+
+- <http://localhost:8000/map.html>: bin location only
+- <http://localhost:8000/map_env.html>: bin location plus the board's
+  temperature and humidity
+
+The status box shows "Waiting for location of bin-rui-001…" until the first
+location arrives. Open the map first, then reset the board: messages are not
+retained, so anything sent before the page opened is not shown.
 
 ### 2. Location from the board's buttons
 
@@ -143,11 +160,13 @@ python3 smartcity/gps_sim.py --point=-33.8568,151.2153
 ```
 
 Negative values need `=`, otherwise the argument looks like an option.
+Invalid input (`--point hello`, `--point 57.7`, `--point 200,11`) is rejected
+with a clear message and nothing is sent.
 
 ### 4. Watching the messages
 
 ```bash
-mosquitto_sub -h test.mosquitto.org -t 'smartcity/#' -v
+mosquitto_sub -h test.mosquitto.org -v -t 'smartcity/#' -t 'SBC/3034353034375105002F0038/#'
 ```
 
 MQTT Explorer (connected to `test.mosquitto.org:1883`) shows the same.
@@ -162,6 +181,7 @@ MQTT Explorer (connected to `test.mosquitto.org:1883`) shows the same.
 | Marker moves | Same, with `"latitude":57.6975,"longitude":11.9799` | Marker moves to Götaplatsen |
 | Board buttons | Press SWT4 | Marker moves to the next preset |
 | GPS simulator | `python3 smartcity/gps_sim.py` | Marker visits 4 points |
+| Environment data | Open `map_env.html`, reset the board, click the bin | Popup shows `🌡 … °C · 💧 … %` |
 
 ### Invalid data (no misleading location)
 
@@ -172,8 +192,9 @@ Invalid data is rejected in three places:
 | Simulator | `--point hello`, `--point 57.7`, `--point 200,11` | Clear error message; nothing is sent |
 | Board | `gps_sim.py --no-fix` (status V) | Nothing published; marker stays |
 | Board | `gps_sim.py --bad-checksum` | Line dropped; marker stays |
-| Board | Latitude above 90°, empty fields | Rejected by the parser (unit tests) |
+| Board | Latitude above 90°, empty fields, other sentence types | Rejected or ignored by the parser (unit tests) |
 | Map | Latitude 200, longitude missing, text instead of a number, `0,0`, other object ID, not JSON | ⚠ warning in the status box; marker stays |
+| Map | Sensor value that is not a plausible number | Ignored; the popup keeps the last good value |
 | Map | No data yet | "Waiting for location…", no marker |
 
 Run all map cases at once (with the map open):
@@ -188,15 +209,48 @@ Run all map cases at once (with the map open):
 g++ -std=c++17 -Wall -Wextra -Iinclude tests/nmea_parser_test.cpp src/nmea_parser.cpp -o nmea_test && ./nmea_test
 ```
 
-Expected output ends with `All tests passed.`
+The 8 cases cover a valid fix, no fix, a wrong checksum, both hemispheres, an
+ignored sentence type, an out-of-range latitude, empty fields and garbage
+before a sentence. The output ends with `All tests passed.`
 
-### Board debug output
+### Board debug output (optional)
 
-The firmware prints to USART3 (header P9, 115200 baud, 8N1), for example
-`Location published: {...}`, `GPS simulator connected` and
-`GPS: invalid NMEA sentence dropped`. It can be read with the kit's logic
-analyzer: GND to P9 GND, CH1 to P9 TX, PulseView with the `fx2lafw` driver,
-1 MHz sample rate, UART decoder at 115200 baud on D0.
+The firmware prints to USART3 (header P9, TX = PD8, 115200 baud, 8N1), for
+example `Location published: {...}`, `GPS simulator connected`,
+`GPS: no fix, location not published` and
+`GPS: invalid NMEA sentence dropped`.
+
+It can be read with the kit's 24 MHz logic analyzer and PulseView:
+
+1. Wiring: analyzer GND to P9 GND, CH1 to P9 TX (or PD8 on the Discovery
+   header).
+2. PulseView: driver `fx2lafw`, 1 MHz sample rate, 10 M samples.
+3. UART decoder: RX = D0, 115200 baud, data format ascii.
+
+USB passthrough of this analyzer through VirtualBox was unreliable
+(`LIBUSB_ERROR_TIMEOUT`). Running PulseView directly on Windows, with the
+WinUSB driver installed through Zadig for USB ID `0925:3881`, avoids this.
+
+## Results
+
+`smartcity/results/` holds evidence from a demo run:
+
+| File | Content |
+|---|---|
+| `mqtt_log.txt` | Every location, temperature and humidity message with a timestamp, recorded during the demo sequence (reset, SWT4, GPS simulator, invalid tests). During `--no-fix` and `--bad-checksum` no location messages appear |
+| `unit_tests.txt` | Output of the parser unit tests |
+
+To record the log again:
+
+```bash
+mosquitto_sub -h test.mosquitto.org -v -F '%I %t %p' -t 'smartcity/#' -t 'SBC/3034353034375105002F0038/#' | tee smartcity/results/mqtt_log.txt
+```
+
+To record the unit test output again:
+
+```bash
+./nmea_test | tee smartcity/results/unit_tests.txt
+```
 
 ## Design decisions
 
@@ -213,9 +267,13 @@ analyzer: GND to P9 GND, CH1 to P9 TX, PulseView with the `fx2lafw` driver,
   with the public broker.
 - **Small TCP receive buffer** (1 KB) for the NMEA socket, so the 48 KB
   FreeRTOS heap stays available for MQTT.
-- **Validation on every layer.** The board filters bad GPS data; the map also
-  validates, because anyone can publish to a public broker. The map builds
-  its popup with `textContent`, not HTML, for the same reason.
+- **Validation on every layer.** The simulator checks its input, the board
+  filters bad GPS data, and the map validates again, because anyone can
+  publish to a public broker. The map builds its popup with `textContent`,
+  not HTML, for the same reason.
+- **Reusing existing topics.** `map_env.html` reads the temperature and
+  humidity the original firmware already publishes, so no firmware change was
+  needed for the environment data.
 
 ## Memory use
 
@@ -232,8 +290,10 @@ The whole feature adds about 6.4 KB of flash (of 1 MB) and 320 B of static RAM.
 | Symptom | Fix |
 |---|---|
 | LCD shows `MQTT off` | Windows sharing stuck: untick and re-tick sharing on the WLAN adapter, or restart the "Internet Connection Sharing (ICS)" service; then reset the board |
-| Map tiles say "Access blocked" | Open the map via `http://localhost:8000/map.html`, not as a file |
+| Map tiles say "Access blocked" | Open the map via `http://localhost:8000/...`, not as a file |
 | Map stays on "Waiting for location…" | Messages are not retained: press reset or SWT4 while the map is open |
+| Popup shows `🌡 —` | Temperature is only sent when it changes by 1 °C: reset the board with the map open |
+| `http.server`: Address already in use | Another server already runs on port 8000: stop it (`pkill -f "http.server 8000"`) |
 | `gps_sim.py`: connection refused | The board is not running the new firmware or `ETH on` is missing: flash again, check `ping 192.168.137.42` |
 | `openocd`: `open failed` | The ST-LINK is not attached to the VM: VirtualBox → Devices → USB |
 
@@ -248,7 +308,11 @@ the demo uses public places in Gothenburg. Check that it is reachable with
 
 - Pothole detection with the board's LSM9DS1 accelerometer (I2C1): publish
   road events with the current location, reusing the same pipeline and map.
-- Fill level or temperature of the bin (external temperature sensor on the
-  ADC, PB1) in the payload and the popup.
+- Real air-quality data (CO₂, PM2.5 sensor) and the bin's fill level in the
+  payload and the popup; the DHT11 only measures temperature and humidity.
+- The board's external analog temperature sensor (ADC, PB1).
+- Recording PulseView captures of the board-side rejection messages
+  (`GPS: no fix …`, `GPS: invalid NMEA sentence dropped`) as additional
+  evidence, and making the analyzer work reliably inside the VM.
 - Retained messages, so the map shows the last location immediately.
 - A private broker with TLS and authentication instead of the public one.
